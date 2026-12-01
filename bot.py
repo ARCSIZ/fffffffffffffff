@@ -1,0 +1,1055 @@
+import asyncio
+import datetime
+import logging
+import os
+import re
+import sqlite3
+from typing import Optional
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    ChatJoinRequest,
+    ChatMemberUpdated,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("cottaven_bot")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+SYS_ADMIN_RAW = os.getenv("SYS_ADMIN", "").strip()
+ADMIN_CHAT_RAW = os.getenv("ADMIN_CHAT", "").strip()
+DB_PATH = os.getenv("DB_PATH", "cottaven_rooms.db").strip()
+
+if not BOT_TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN в переменных окружения!")
+
+SYS_ADMIN_ID: Optional[int] = int(SYS_ADMIN_RAW) if SYS_ADMIN_RAW.lstrip("-").isdigit() else None
+ADMIN_CHAT_ID: Optional[int] = int(ADMIN_CHAT_RAW) if ADMIN_CHAT_RAW.lstrip("-").isdigit() else None
+
+
+def norm_username(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = raw.strip().lstrip("@").lower()
+    return cleaned or None
+
+
+def format_duration(seconds: int) -> str:
+    if seconds < 0:
+        seconds = 0
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    secs = seconds % 60
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+class Database:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._init_db()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._conn() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS bot_roles (
+                    user_id INTEGER,
+                    username TEXT,
+                    role TEXT NOT NULL, -- 'admin' | 'host'
+                    UNIQUE(role, user_id),
+                    UNIQUE(role, username)
+                );
+
+                CREATE TABLE IF NOT EXISTS invite_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    invite_link TEXT NOT NULL UNIQUE,
+                    target_username TEXT NOT NULL,
+                    created_by INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    used_by INTEGER,
+                    used_at INTEGER,
+                    status TEXT NOT NULL DEFAULT 'active' -- 'active' | 'used' | 'revoked'
+                );
+
+                CREATE TABLE IF NOT EXISTS rooms (
+                    room_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL UNIQUE,
+                    thread_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'free', -- 'free' | 'occupied'
+                    host_id INTEGER,
+                    host_username TEXT,
+                    started_at INTEGER,
+                    panel_message_id INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS scheduled_briefings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id INTEGER NOT NULL,
+                    room_chat_id INTEGER NOT NULL,
+                    room_title TEXT NOT NULL,
+                    host_id INTEGER NOT NULL,
+                    host_username TEXT,
+                    usernames_json TEXT NOT NULL,
+                    run_at INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending' -- 'pending' | 'sent'
+                );
+                """
+            )
+            if SYS_ADMIN_ID:
+                conn.execute(
+                    "INSERT OR IGNORE INTO bot_roles (user_id, username, role) VALUES (?, NULL, 'admin')",
+                    (SYS_ADMIN_ID,),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO bot_roles (user_id, username, role) VALUES (?, NULL, 'host')",
+                    (SYS_ADMIN_ID,),
+                )
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def get_setting(self, key: str) -> Optional[str]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return row["value"] if row else None
+
+    def get_notify_topic_id(self) -> Optional[int]:
+        val = self.get_setting("notify_topic_id")
+        return int(val) if val and val.isdigit() else None
+
+    def add_role(self, role: str, user_id: Optional[int], username: Optional[str]) -> None:
+        u_norm = norm_username(username)
+        with self._conn() as conn:
+            if user_id is not None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO bot_roles (user_id, username, role) VALUES (?, ?, ?)",
+                    (user_id, u_norm, role),
+                )
+                if u_norm:
+                    conn.execute(
+                        "UPDATE bot_roles SET username = ? WHERE role = ? AND user_id = ?",
+                        (u_norm, role, user_id),
+                    )
+            elif u_norm:
+                conn.execute(
+                    "INSERT OR IGNORE INTO bot_roles (user_id, username, role) VALUES (NULL, ?, ?)",
+                    (u_norm, role),
+                )
+
+    def sync_user_id_by_username(self, user_id: int, username: Optional[str]) -> None:
+        u_norm = norm_username(username)
+        if not u_norm:
+            return
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE bot_roles SET user_id = ? WHERE username = ? AND user_id IS NULL",
+                (user_id, u_norm),
+            )
+
+    def is_sys_admin(self, user_id: Optional[int]) -> bool:
+        return bool(user_id and SYS_ADMIN_ID and user_id == SYS_ADMIN_ID)
+
+    def is_bot_admin(self, user_id: Optional[int], username: Optional[str] = None) -> bool:
+        if not user_id and not username:
+            return False
+        if self.is_sys_admin(user_id):
+            return True
+        u_norm = norm_username(username)
+        with self._conn() as conn:
+            if user_id:
+                row = conn.execute(
+                    "SELECT 1 FROM bot_roles WHERE role = 'admin' AND user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                if row:
+                    return True
+            if u_norm:
+                row = conn.execute(
+                    "SELECT 1 FROM bot_roles WHERE role = 'admin' AND username = ?",
+                    (u_norm,),
+                ).fetchone()
+                if row:
+                    return True
+        return False
+
+    def is_host(self, user_id: Optional[int], username: Optional[str] = None) -> bool:
+        if self.is_bot_admin(user_id, username):
+            return True
+        u_norm = norm_username(username)
+        with self._conn() as conn:
+            if user_id:
+                row = conn.execute(
+                    "SELECT 1 FROM bot_roles WHERE role = 'host' AND user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                if row:
+                    return True
+            if u_norm:
+                row = conn.execute(
+                    "SELECT 1 FROM bot_roles WHERE role = 'host' AND username = ?",
+                    (u_norm,),
+                ).fetchone()
+                if row:
+                    return True
+        return False
+
+    def add_invite_link(
+        self,
+        chat_id: int,
+        invite_link: str,
+        target_username: str,
+        created_by: int,
+    ) -> None:
+        now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO invite_links (chat_id, invite_link, target_username, created_by, created_at, status)
+                VALUES (?, ?, ?, ?, ?, 'active')
+                """,
+                (chat_id, invite_link, norm_username(target_username), created_by, now),
+            )
+
+    def get_invite_by_link(self, invite_link: str) -> Optional[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT * FROM invite_links WHERE invite_link = ?",
+                (invite_link,),
+            ).fetchone()
+
+    def mark_invite_used(self, invite_id: int, used_by: int) -> None:
+        now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE invite_links SET status = 'used', used_by = ?, used_at = ? WHERE id = ?",
+                (used_by, now, invite_id),
+            )
+
+    def upsert_room(self, chat_id: int, title: str, thread_id: Optional[int]) -> int:
+        with self._conn() as conn:
+            existing = conn.execute("SELECT room_id FROM rooms WHERE chat_id = ?", (chat_id,)).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE rooms SET title = ?, thread_id = ? WHERE chat_id = ?",
+                    (title, thread_id, chat_id),
+                )
+                return int(existing["room_id"])
+            cur = conn.execute(
+                "INSERT INTO rooms (title, chat_id, thread_id, status) VALUES (?, ?, ?, 'free')",
+                (title, chat_id, thread_id),
+            )
+            return int(cur.lastrowid)
+
+    def list_rooms(self) -> list[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute("SELECT * FROM rooms ORDER BY room_id ASC").fetchall()
+
+    def get_room(self, room_id: int) -> Optional[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute("SELECT * FROM rooms WHERE room_id = ?", (room_id,)).fetchone()
+
+    def get_room_by_chat(self, chat_id: int) -> Optional[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute("SELECT * FROM rooms WHERE chat_id = ?", (chat_id,)).fetchone()
+
+    def occupy_room(self, room_id: int, host_id: int, host_username: Optional[str]) -> bool:
+        now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        with self._conn() as conn:
+            row = conn.execute("SELECT status FROM rooms WHERE room_id = ?", (room_id,)).fetchone()
+            if not row or row["status"] != "free":
+                return False
+            conn.execute(
+                """
+                UPDATE rooms
+                SET status = 'occupied', host_id = ?, host_username = ?, started_at = ?
+                WHERE room_id = ?
+                """,
+                (host_id, norm_username(host_username), now, room_id),
+            )
+            return True
+
+    def set_panel_message_id(self, room_id: int, message_id: Optional[int]) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE rooms SET panel_message_id = ? WHERE room_id = ?",
+                (message_id, room_id),
+            )
+
+    def release_room(self, room_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE rooms
+                SET status = 'free', host_id = NULL, host_username = NULL, started_at = NULL, panel_message_id = NULL
+                WHERE room_id = ?
+                """,
+                (room_id,),
+            )
+
+    def add_scheduled_briefing(
+        self,
+        room_id: int,
+        room_chat_id: int,
+        room_title: str,
+        host_id: int,
+        host_username: Optional[str],
+        usernames_csv: str,
+        run_at: int,
+    ) -> int:
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO scheduled_briefings
+                (room_id, room_chat_id, room_title, host_id, host_username, usernames_json, run_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+                """,
+                (
+                    room_id,
+                    room_chat_id,
+                    room_title,
+                    host_id,
+                    norm_username(host_username),
+                    usernames_csv,
+                    run_at,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_due_briefings(self, now_ts: int) -> list[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT * FROM scheduled_briefings WHERE status = 'pending' AND run_at <= ? ORDER BY run_at ASC",
+                (now_ts,),
+            ).fetchall()
+
+    def mark_briefing_sent(self, briefing_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE scheduled_briefings SET status = 'sent' WHERE id = ?",
+                (briefing_id,),
+            )
+
+
+db = Database(DB_PATH)
+router = Router()
+
+
+class FlowStates(StatesGroup):
+    waiting_link_target = State()
+    waiting_briefing_users = State()
+    waiting_briefing_delay = State()
+
+
+def parse_target_arg(arg_text: Optional[str]) -> tuple[Optional[int], Optional[str]]:
+    if not arg_text:
+        return None, None
+    token = arg_text.strip().split()[0]
+    if token.lstrip("-").isdigit():
+        return int(token), None
+    u = norm_username(token)
+    return None, u
+
+
+async def kick_without_ban(bot: Bot, chat_id: int, user_id: int) -> bool:
+    try:
+        await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+        await bot.unban_chat_member(chat_id=chat_id, user_id=user_id, only_if_banned=True)
+        return True
+    except Exception as exc:
+        logger.warning("Не удалось кикнуть %s из чата %s: %s", user_id, chat_id, exc)
+        return False
+
+
+def build_rooms_keyboard() -> InlineKeyboardMarkup:
+    rooms = db.list_rooms()
+    rows: list[list[InlineKeyboardButton]] = []
+    for r in rooms:
+        status_label = "СВОБОДНА" if r["status"] == "free" else f"ЗАНЯТА (@{r['host_username'] or r['host_id']})"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"Комната #{r['room_id']} · {r['title']} [{status_label}]",
+                    callback_data=f"occupy:{r['room_id']}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="🔄 Обновить список", callback_data="refresh_rooms")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_room_panel_keyboard(room_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📋 Пригласить", callback_data=f"panel_invite:{room_id}"),
+                InlineKeyboardButton(text="🔓 Освободить комнату", callback_data=f"panel_free:{room_id}"),
+            ]
+        ]
+    )
+
+
+async def send_room_panel(bot: Bot, room: sqlite3.Row) -> None:
+    now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    started_at = room["started_at"] or now_ts
+    elapsed = format_duration(now_ts - started_at)
+    host_tag = f"@{room['host_username']}" if room["host_username"] else f"ID {room['host_id']}"
+
+    text = (
+        f"<b>КОМНАТА #{room['room_id']} · {room['title']}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Статус:</b> ЗАНЯТА\n"
+        f"<b>Хост:</b> {host_tag} (<code>{room['host_id']}</code>)\n"
+        f"<b>Таймер сессии:</b> <code>{elapsed}</code>\n\n"
+        f"Выберите действие на панели управления:"
+    )
+    msg = await bot.send_message(
+        chat_id=room["chat_id"],
+        message_thread_id=room["thread_id"],
+        text=text,
+        reply_markup=build_room_panel_keyboard(int(room["room_id"])),
+    )
+    db.set_panel_message_id(int(room["room_id"]), msg.message_id)
+
+
+async def notify_admin_topic(bot: Bot, text: str) -> None:
+    if not ADMIN_CHAT_ID:
+        return
+    topic_id = db.get_notify_topic_id()
+    try:
+        await bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            message_thread_id=topic_id,
+            text=text,
+        )
+    except Exception as exc:
+        logger.warning("Ошибка отправки в топик %s чата %s: %s", topic_id, ADMIN_CHAT_ID, exc)
+
+
+async def create_personal_request_link(
+    bot: Bot,
+    target_chat_id: int,
+    target_username: str,
+    created_by: int,
+) -> str:
+    u_norm = norm_username(target_username)
+    if not u_norm:
+        raise ValueError("Некорректный юзернейм")
+    invite = await bot.create_chat_invite_link(
+        chat_id=target_chat_id,
+        name=f"req_{u_norm[:20]}",
+        member_limit=1,
+        creates_join_request=True,
+    )
+    db.add_invite_link(
+        chat_id=target_chat_id,
+        invite_link=invite.invite_link,
+        target_username=u_norm,
+        created_by=created_by,
+    )
+    return invite.invite_link
+
+
+async def dispatch_briefing_now(
+    bot: Bot,
+    room_id: int,
+    room_chat_id: int,
+    room_title: str,
+    host_id: int,
+    host_username: Optional[str],
+    usernames: list[str],
+    deliver_chat_id: int,
+    deliver_thread_id: Optional[int] = None,
+) -> None:
+    generated: list[tuple[str, str]] = []
+    for u in usernames:
+        link = await create_personal_request_link(
+            bot=bot,
+            target_chat_id=room_chat_id,
+            target_username=u,
+            created_by=host_id,
+        )
+        generated.append((u, link))
+
+    host_label = f"@{host_username}" if host_username else f"ID {host_id}"
+    lines_host = [
+        f"<b>ПРОФИЛАКТИЧЕСКАЯ БЕСЕДА · КОМНАТА #{room_id} ({room_title})</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"<b>Хост:</b> {host_label}",
+        "<b>Персональные ссылки (только с заявкой):</b>",
+    ]
+    for u, link in generated:
+        lines_host.append(f"• @{u}: {link}")
+
+    await bot.send_message(
+        chat_id=deliver_chat_id,
+        message_thread_id=deliver_thread_id,
+        text="\n".join(lines_host),
+        disable_web_page_preview=True,
+    )
+
+    users_list_str = ", ".join(f"@{u}" for u, _ in generated)
+    admin_text = (
+        f"<b>НАЗНАЧЕНА ПРОФИЛАКТИЧЕСКАЯ БЕСЕДА</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Комната:</b> #{room_id} · {room_title}\n"
+        f"<b>Хост:</b> {host_label} (<code>{host_id}</code>)\n"
+        f"<b>Участники:</b> {users_list_str}"
+    )
+    await notify_admin_topic(bot, admin_text)
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    db.sync_user_id_by_username(user.id, user.username)
+
+    if not db.is_host(user.id, user.username):
+        await message.answer(
+            "<b>Доступ ограничен</b>\n"
+            "Занимать комнаты и управлять панелью могут только пользователи из белого списка хостов и администраторы бота."
+        )
+        return
+
+    rooms = db.list_rooms()
+    if not rooms:
+        await message.answer(
+            "<b>Главное меню</b>\n"
+            "Список комнат пока пуст. Добавьте комнату командой <code>/SC</code> в нужном чате."
+        )
+        return
+
+    await message.answer(
+        "<b>Главное меню комнат</b>\n"
+        "Выберите свободную комнату, чтобы занять её:",
+        reply_markup=build_rooms_keyboard(),
+    )
+
+
+@router.message(Command("STN"))
+async def cmd_stn(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+    topic_id = message.message_thread_id
+    db.set_setting("notify_topic_id", str(topic_id) if topic_id else "0")
+    await message.reply(
+        f"<b>Топик оповещений сохранён</b>\n"
+        f"Чат: <code>{message.chat.id}</code>\n"
+        f"Топик ID: <code>{topic_id or 'Основной чат'}</code>"
+    )
+
+
+@router.message(Command("AD"))
+async def cmd_ad(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_sys_admin(user.id):
+        await message.reply("Команда <code>/AD</code> доступна только системному администратору.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    target_id, target_u = parse_target_arg(parts[1] if len(parts) > 1 else None)
+    if not target_id and not target_u:
+        await message.reply("Использование: <code>/AD @username</code> или <code>/AD user_id</code>")
+        return
+    db.add_role("admin", target_id, target_u)
+    db.add_role("host", target_id, target_u)
+    label = f"@{target_u}" if target_u else f"<code>{target_id}</code>"
+    await message.reply(f"Пользователь {label} добавлен в <b>администраторы бота</b>.")
+
+
+@router.message(Command("AH"))
+async def cmd_ah(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    target_id, target_u = parse_target_arg(parts[1] if len(parts) > 1 else None)
+    if not target_id and not target_u:
+        await message.reply("Использование: <code>/AH @username</code> или <code>/AH user_id</code>")
+        return
+    db.add_role("host", target_id, target_u)
+    label = f"@{target_u}" if target_u else f"<code>{target_id}</code>"
+    await message.reply(f"Пользователь {label} добавлен в <b>белый список хостов</b>.")
+
+
+@router.message(Command("SC"))
+async def cmd_sc(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+    if message.chat.type == "private":
+        await message.reply("Команду <code>/SC</code> нужно вызывать внутри группы/супергруппы комнаты.")
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    custom_title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else (message.chat.title or f"Чат {message.chat.id}")
+    room_id = db.upsert_room(
+        chat_id=message.chat.id,
+        title=custom_title,
+        thread_id=message.message_thread_id,
+    )
+    await message.reply(
+        f"<b>Комната зарегистрирована</b>\n"
+        f"Номер: <b>#{room_id}</b>\n"
+        f"Название: <b>{custom_title}</b>\n"
+        f"Chat ID: <code>{message.chat.id}</code>"
+    )
+
+
+@router.message(Command("HP"))
+async def cmd_hp(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    room = db.get_room_by_chat(message.chat.id)
+    if not room:
+        await message.reply("Этот чат не зарегистрирован как комната через <code>/SC</code>.")
+        return
+
+    is_admin = db.is_bot_admin(user.id, user.username)
+    is_room_host = room["host_id"] == user.id
+    if not is_admin and not is_room_host:
+        await message.reply("Управлять этой комнатой может текущий хост или администратор бота.")
+        return
+
+    await send_room_panel(message.bot, room)
+
+
+@router.message(Command("DS"))
+async def cmd_ds(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    room = db.get_room_by_chat(message.chat.id)
+    is_admin = db.is_bot_admin(user.id, user.username)
+    is_room_host = bool(room and room["host_id"] == user.id)
+    if not is_admin and not is_room_host:
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    target_id, target_u = parse_target_arg(parts[1] if len(parts) > 1 else None)
+    if not target_id and message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+
+    if not target_id:
+        await message.reply("Укажите ID пользователя (<code>/DS 123456789</code>) или ответьте на сообщение участника.")
+        return
+
+    if db.is_sys_admin(target_id):
+        await message.reply("Нельзя удалить системного администратора.")
+        return
+
+    ok = await kick_without_ban(message.bot, message.chat.id, target_id)
+    if ok:
+        await message.reply(f"Участник <code>{target_id}</code> удалён из группы (без чёрного списка).")
+    else:
+        await message.reply("Не удалось удалить участника. Проверьте права бота в группе.")
+
+
+# Создание персональной ссылки админом бота: /link @username (работает в ЛС и в группе)
+@router.message(Command("link"))
+async def cmd_link(message: Message, state: FSMContext) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and norm_username(parts[1]):
+        u_norm = norm_username(parts[1])
+        # Если команда вызвана в группе, создаём ссылку в этот чат; если в ЛС — спрашиваем/используем первую комнату или чат
+        target_chat_id = message.chat.id if message.chat.type != "private" else (ADMIN_CHAT_ID or 0)
+        if not target_chat_id:
+            rooms = db.list_rooms()
+            if rooms:
+                target_chat_id = int(rooms[0]["chat_id"])
+        if not target_chat_id:
+            await message.reply("Не указан целевой чат. Вызовите <code>/link @username</code> в нужной группе.")
+            return
+        link = await create_personal_request_link(message.bot, target_chat_id, u_norm, user.id)
+        await message.reply(
+            f"<b>Персональная ссылка создана</b>\n"
+            f"Для пользователя: <b>@{u_norm}</b>\n"
+            f"Режим: заявка на вступление (1 вход)\n"
+            f"Ссылка: {link}",
+            disable_web_page_preview=True,
+        )
+        return
+
+    await state.set_state(FlowStates.waiting_link_target)
+    await state.update_data(origin_chat_id=message.chat.id, origin_thread_id=message.message_thread_id)
+    await message.reply("Отправьте <code>@username</code> пользователя, для которого нужно создать персональную ссылку:")
+
+
+@router.message(FlowStates.waiting_link_target)
+async def process_link_target(message: Message, state: FSMContext) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        await state.clear()
+        return
+
+    u_norm = norm_username(message.text)
+    if not u_norm:
+        await message.reply("Пожалуйста, укажите корректный <code>@username</code>.")
+        return
+
+    data = await state.get_data()
+    origin_chat_id = int(data.get("origin_chat_id") or message.chat.id)
+    target_chat_id = origin_chat_id if origin_chat_id < 0 else (ADMIN_CHAT_ID or 0)
+    if not target_chat_id:
+        rooms = db.list_rooms()
+        if rooms:
+            target_chat_id = int(rooms[0]["chat_id"])
+
+    await state.clear()
+    if not target_chat_id:
+        await message.reply("Не найден целевой чат для создания ссылки.")
+        return
+
+    link = await create_personal_request_link(message.bot, target_chat_id, u_norm, user.id)
+    await message.reply(
+        f"<b>Персональная ссылка создана</b>\n"
+        f"Для пользователя: <b>@{u_norm}</b>\n"
+        f"Режим: заявка на вступление (1 вход)\n"
+        f"Ссылка: {link}",
+        disable_web_page_preview=True,
+    )
+
+
+@router.chat_join_request()
+async def on_join_request(event: ChatJoinRequest, bot: Bot) -> None:
+    req_user = event.from_user
+    req_u = norm_username(req_user.username)
+    db.sync_user_id_by_username(req_user.id, req_u)
+
+    invite_link_str = event.invite_link.invite_link if event.invite_link else None
+    if not invite_link_str:
+        await bot.decline_chat_join_request(chat_id=event.chat.id, user_id=req_user.id)
+        return
+
+    rec = db.get_invite_by_link(invite_link_str)
+    if not rec or rec["status"] != "active" or int(rec["chat_id"]) != event.chat.id:
+        await bot.decline_chat_join_request(chat_id=event.chat.id, user_id=req_user.id)
+        return
+
+    expected_u = norm_username(rec["target_username"])
+    if req_u and expected_u and req_u == expected_u:
+        await bot.approve_chat_join_request(chat_id=event.chat.id, user_id=req_user.id)
+        db.mark_invite_used(int(rec["id"]), req_user.id)
+    else:
+        await bot.decline_chat_join_request(chat_id=event.chat.id, user_id=req_user.id)
+
+
+@router.callback_query(F.data == "refresh_rooms")
+async def cb_refresh_rooms(callback: CallbackQuery) -> None:
+    await callback.message.edit_text(
+        "<b>Главное меню комнат</b>\n"
+        "Выберите свободную комнату, чтобы занять её:",
+        reply_markup=build_rooms_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("occupy:"))
+async def cb_occupy_room(callback: CallbackQuery, bot: Bot) -> None:
+    user = callback.from_user
+    if not db.is_host(user.id, user.username):
+        await callback.answer("Недостаточно прав для занятия комнаты.", show_alert=True)
+        return
+
+    room_id = int(callback.data.split(":", 1)[1])
+    room = db.get_room(room_id)
+    if not room:
+        await callback.answer("Комната не найдена.", show_alert=True)
+        return
+
+    if room["status"] != "free" and not db.is_bot_admin(user.id, user.username):
+        await callback.answer("Эта комната уже занята.", show_alert=True)
+        return
+
+    # Если админ вмешивается в занятую комнату — освобождаем/перехватываем или открываем панель
+    if room["status"] == "free":
+        ok = db.occupy_room(room_id, user.id, user.username)
+        if not ok:
+            await callback.answer("Не удалось занять комнату.", show_alert=True)
+            return
+
+    updated_room = db.get_room(room_id)
+    await callback.message.edit_reply_markup(reply_markup=build_rooms_keyboard())
+    await callback.answer(f"Комната #{room_id} закреплена за вами.")
+
+    try:
+        await bot.send_message(
+            chat_id=updated_room["chat_id"],
+            message_thread_id=updated_room["thread_id"],
+            text=(
+                f"<b>Приветствуем хоста комнаты!</b>\n"
+                f"Комната <b>#{updated_room['room_id']} · {updated_room['title']}</b> занята пользователем "
+                f"<b>{('@' + user.username) if user.username else user.full_name}</b>."
+            ),
+        )
+        await send_room_panel(bot, updated_room)
+    except Exception as exc:
+        logger.warning("Не удалось отправить приветствие/панель в комнату %s: %s", room_id, exc)
+
+
+# Приветствие и отправка панели при входе хоста в чат комнаты, если он занял комнату
+@router.chat_member()
+async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot) -> None:
+    new_status = event.new_chat_member.status
+    old_status = event.old_chat_member.status
+    if old_status in ("left", "kicked") and new_status in ("member", "administrator", "restricted"):
+        room = db.get_room_by_chat(event.chat.id)
+        if room and room["status"] == "occupied" and room["host_id"] == event.new_chat_member.user.id:
+            if not room["panel_message_id"]:
+                await send_room_panel(bot, room)
+
+
+@router.callback_query(F.data.startswith("panel_free:"))
+async def cb_panel_free(callback: CallbackQuery, bot: Bot) -> None:
+    user = callback.from_user
+    room_id = int(callback.data.split(":", 1)[1])
+    room = db.get_room(room_id)
+    if not room:
+        await callback.answer("Комната не найдена.", show_alert=True)
+        return
+
+    is_admin = db.is_bot_admin(user.id, user.username)
+    is_room_host = room["host_id"] == user.id
+    if not is_admin and not is_room_host:
+        await callback.answer("Освободить комнату может только хост или администратор.", show_alert=True)
+        return
+
+    chat_id = int(room["chat_id"])
+    host_id = room["host_id"]
+    host_username = room["host_username"]
+    started_at = room["started_at"]
+    now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    elapsed_str = format_duration(now_ts - started_at) if started_at else "00:00:00"
+
+    bot_member = await bot.get_me()
+    admins_in_chat = await bot.get_chat_administrators(chat_id)
+    protected_ids = {bot_member.id}
+    if SYS_ADMIN_ID:
+        protected_ids.add(SYS_ADMIN_ID)
+    for adm in admins_in_chat:
+        protected_ids.add(adm.user.id)
+
+    # Кикаем хоста, если он не в списке защищённых (не админ чата и не SYS_ADMIN)
+    kicked_count = 0
+    if host_id and host_id not in protected_ids:
+        if await kick_without_ban(bot, chat_id, int(host_id)):
+            kicked_count += 1
+
+    # Попытка кикнуть недавних участников через get_chat_member не даёт полный список всех участников
+    # без хранения списка участников при входе — фиксируем вошедших участников через chat_member
+    db.release_room(room_id)
+    await callback.answer("Комната освобождена.")
+
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            message_thread_id=room["thread_id"],
+            text=(
+                f"<b>Комната #{room_id} · {room['title']} освобождена</b>\n"
+                f"Длительность сессии: <code>{elapsed_str}</code>"
+            ),
+        )
+    except Exception:
+        pass
+
+    host_tag = f"@{host_username}" if host_username else f"ID {host_id}"
+    await notify_admin_topic(
+        bot,
+        (
+            f"<b>КОМНАТА ОСВОБОЖДЕНА</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Комната:</b> #{room_id} · {room['title']}\n"
+            f"<b>Хост:</b> {host_tag} (<code>{host_id}</code>)\n"
+            f"<b>Длительность:</b> <code>{elapsed_str}</code>\n"
+            f"<b>Исключено (без ЧС):</b> {kicked_count}"
+        ),
+    )
+
+
+@router.callback_query(F.data.startswith("panel_invite:"))
+async def cb_panel_invite(callback: CallbackQuery, state: FSMContext) -> None:
+    user = callback.from_user
+    room_id = int(callback.data.split(":", 1)[1])
+    room = db.get_room(room_id)
+    if not room:
+        await callback.answer("Комната не найдена.", show_alert=True)
+        return
+
+    if not db.is_bot_admin(user.id, user.username) and room["host_id"] != user.id:
+        await callback.answer("Нет прав для приглашения.", show_alert=True)
+        return
+
+    await state.set_state(FlowStates.waiting_briefing_users)
+    await state.update_data(
+        room_id=room_id,
+        room_chat_id=int(room["chat_id"]),
+        room_title=room["title"],
+        deliver_chat_id=callback.message.chat.id,
+        deliver_thread_id=callback.message.message_thread_id,
+    )
+    await callback.message.reply(
+        "<b>Назначение профилактической беседы</b>\n"
+        "Отправьте <code>@username</code> участников через пробел, запятую или с новой строки:"
+    )
+    await callback.answer()
+
+
+@router.message(FlowStates.waiting_briefing_users)
+async def process_briefing_users(message: Message, state: FSMContext) -> None:
+    raw_tokens = re.split(r"[\s,;]+", message.text or "")
+    usernames: list[str] = []
+    for tok in raw_tokens:
+        u = norm_username(tok)
+        if u and u not in usernames:
+            usernames.append(u)
+
+    if not usernames:
+        await message.reply("Не найдено ни одного корректного <code>@username</code>. Попробуйте ещё раз.")
+        return
+
+    await state.update_data(briefing_usernames=usernames)
+    await state.set_state(FlowStates.waiting_briefing_delay)
+    await message.reply(
+        f"Участников: <b>{len(usernames)}</b> ({', '.join('@' + u for u in usernames)})\n\n"
+        "Когда выдать ссылки и отправить уведомление?\n"
+        "• Напишите <code>сейчас</code> — для мгновенной выдачи\n"
+        "• Или укажите задержку в минутах, например <code>15</code> (через 15 минут)"
+    )
+
+
+@router.message(FlowStates.waiting_briefing_delay)
+async def process_briefing_delay(message: Message, state: FSMContext) -> None:
+    user = message.from_user
+    if not user:
+        await state.clear()
+        return
+
+    txt = (message.text or "").strip().lower()
+    data = await state.get_data()
+    await state.clear()
+
+    room_id = int(data["room_id"])
+    room_chat_id = int(data["room_chat_id"])
+    room_title = str(data["room_title"])
+    deliver_chat_id = int(data["deliver_chat_id"])
+    deliver_thread_id = data.get("deliver_thread_id")
+    usernames: list[str] = data["briefing_usernames"]
+
+    if txt in ("сейчас", "now", "0"):
+        await dispatch_briefing_now(
+            bot=message.bot,
+            room_id=room_id,
+            room_chat_id=room_chat_id,
+            room_title=room_title,
+            host_id=user.id,
+            host_username=user.username,
+            usernames=usernames,
+            deliver_chat_id=deliver_chat_id,
+            deliver_thread_id=deliver_thread_id,
+        )
+        return
+
+    if txt.isdigit() and int(txt) > 0:
+        minutes = int(txt)
+        now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        run_at = now_ts + minutes * 60
+        db.add_scheduled_briefing(
+            room_id=room_id,
+            room_chat_id=room_chat_id,
+            room_title=room_title,
+            host_id=user.id,
+            host_username=user.username,
+            usernames_csv=",".join(usernames),
+            run_at=run_at,
+        )
+        await message.reply(
+            f"Профилактическая беседа запланирована через <b>{minutes} мин.</b> для: "
+            f"{', '.join('@' + u for u in usernames)}."
+        )
+        return
+
+    await message.reply("Некорректный формат времени. Запустите кнопку «Пригласить» заново.")
+
+
+async def scheduled_briefings_worker(bot: Bot) -> None:
+    while True:
+        try:
+            now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+            due = db.get_due_briefings(now_ts)
+            for item in due:
+                usernames = [u for u in str(item["usernames_json"]).split(",") if u]
+                await dispatch_briefing_now(
+                    bot=bot,
+                    room_id=int(item["room_id"]),
+                    room_chat_id=int(item["room_chat_id"]),
+                    room_title=str(item["room_title"]),
+                    host_id=int(item["host_id"]),
+                    host_username=item["host_username"],
+                    usernames=usernames,
+                    deliver_chat_id=int(item["room_chat_id"]),
+                    deliver_thread_id=None,
+                )
+                db.mark_briefing_sent(int(item["id"]))
+        except Exception as exc:
+            logger.exception("Ошибка в планировщике бесед: %s", exc)
+        await asyncio.sleep(10)
+
+
+async def main() -> None:
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    worker_task = asyncio.create_task(scheduled_briefings_worker(bot))
+    try:
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
+    finally:
+        worker_task.cancel()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
