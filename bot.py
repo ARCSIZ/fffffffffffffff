@@ -182,6 +182,32 @@ class Database:
                     (u_norm, role),
                 )
 
+    def remove_role(self, role: str, user_id: Optional[int], username: Optional[str]) -> bool:
+        u_norm = norm_username(username)
+        with self._conn() as conn:
+            if user_id is not None:
+                if SYS_ADMIN_ID and user_id == SYS_ADMIN_ID:
+                    return False
+                cur = conn.execute(
+                    "DELETE FROM bot_roles WHERE role = ? AND user_id = ?",
+                    (role, user_id),
+                )
+                return cur.rowcount > 0
+            if u_norm:
+                cur = conn.execute(
+                    "DELETE FROM bot_roles WHERE role = ? AND username = ?",
+                    (role, u_norm),
+                )
+                return cur.rowcount > 0
+        return False
+
+    def list_roles(self, role: str) -> list[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT user_id, username FROM bot_roles WHERE role = ? ORDER BY rowid ASC",
+                (role,),
+            ).fetchall()
+
     def sync_user_id_by_username(self, user_id: int, username: Optional[str]) -> None:
         u_norm = norm_username(username)
         if not u_norm:
@@ -437,6 +463,22 @@ def parse_target_arg(arg_text: Optional[str]) -> tuple[Optional[int], Optional[s
     return None, norm_username(token)
 
 
+def format_role_entry(row: sqlite3.Row) -> str:
+    uid = row["user_id"]
+    uname = row["username"]
+    parts: list[str] = []
+    if uname:
+        parts.append(f"@{uname}")
+    if uid is not None:
+        parts.append(f"<code>{uid}</code>")
+    if not parts:
+        parts.append("неизвестно")
+    line = " · ".join(parts)
+    if uid is not None and SYS_ADMIN_ID and int(uid) == SYS_ADMIN_ID:
+        line += " [SYS_ADMIN]"
+    return f"• {line}"
+
+
 async def kick_without_ban(bot: Bot, chat_id: int, user_id: int) -> bool:
     try:
         await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
@@ -658,6 +700,41 @@ async def cmd_ad(message: Message) -> None:
     await message.reply(f"Пользователь {label} добавлен в <b>администраторы бота</b>.")
 
 
+@router.message(Command("RA"))
+async def cmd_ra(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_sys_admin(user.id):
+        await message.reply("Команда <code>/RA</code> доступна только системному администратору.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    target_id, target_u = parse_target_arg(parts[1] if len(parts) > 1 else None)
+    if not target_id and not target_u:
+        await message.reply("Использование: <code>/RA @username</code> или <code>/RA user_id</code>")
+        return
+    if target_id and db.is_sys_admin(target_id):
+        await message.reply("Нельзя снять права у системного администратора.")
+        return
+    label = f"@{target_u}" if target_u else f"<code>{target_id}</code>"
+    if db.remove_role("admin", target_id, target_u):
+        await message.reply(f"Права администратора бота сняты с пользователя {label}.")
+    else:
+        await message.reply(f"Пользователь {label} не найден среди администраторов бота.")
+
+
+@router.message(Command("AL"))
+async def cmd_al(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+    rows = db.list_roles("admin")
+    if not rows:
+        await message.reply("<b>Список администраторов бота</b>\nСписок пуст.")
+        return
+    lines = ["<b>Список администраторов бота</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    lines.extend(format_role_entry(r) for r in rows)
+    await message.reply("\n".join(lines))
+
+
 @router.message(Command("AH"))
 async def cmd_ah(message: Message) -> None:
     user = message.from_user
@@ -671,6 +748,40 @@ async def cmd_ah(message: Message) -> None:
     db.add_role("host", target_id, target_u)
     label = f"@{target_u}" if target_u else f"<code>{target_id}</code>"
     await message.reply(f"Пользователь {label} добавлен в <b>белый список хостов</b>.")
+
+
+@router.message(Command("RH"))
+async def cmd_rh(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    target_id, target_u = parse_target_arg(parts[1] if len(parts) > 1 else None)
+    if not target_id and not target_u:
+        await message.reply("Использование: <code>/RH @username</code> или <code>/RH user_id</code>")
+        return
+    if target_id and db.is_sys_admin(target_id):
+        await message.reply("Нельзя удалить системного администратора из хостов.")
+        return
+    label = f"@{target_u}" if target_u else f"<code>{target_id}</code>"
+    if db.remove_role("host", target_id, target_u):
+        await message.reply(f"Пользователь {label} удалён из белого списка хостов.")
+    else:
+        await message.reply(f"Пользователь {label} не найден в белом списке хостов.")
+
+
+@router.message(Command("HL"))
+async def cmd_hl(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+    rows = db.list_roles("host")
+    if not rows:
+        await message.reply("<b>Белый список хостов</b>\nСписок пуст.")
+        return
+    lines = ["<b>Белый список хостов</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    lines.extend(format_role_entry(r) for r in rows)
+    await message.reply("\n".join(lines))
 
 
 @router.message(Command("SC"))
