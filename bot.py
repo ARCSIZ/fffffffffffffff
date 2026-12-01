@@ -80,7 +80,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS bot_roles (
                     user_id INTEGER,
                     username TEXT,
-                    role TEXT NOT NULL, -- 'admin' | 'host'
+                    role TEXT NOT NULL,
                     UNIQUE(role, user_id),
                     UNIQUE(role, username)
                 );
@@ -94,7 +94,7 @@ class Database:
                     created_at INTEGER NOT NULL,
                     used_by INTEGER,
                     used_at INTEGER,
-                    status TEXT NOT NULL DEFAULT 'active' -- 'active' | 'used' | 'revoked'
+                    status TEXT NOT NULL DEFAULT 'active'
                 );
 
                 CREATE TABLE IF NOT EXISTS rooms (
@@ -102,11 +102,19 @@ class Database:
                     title TEXT NOT NULL,
                     chat_id INTEGER NOT NULL UNIQUE,
                     thread_id INTEGER,
-                    status TEXT NOT NULL DEFAULT 'free', -- 'free' | 'occupied'
+                    status TEXT NOT NULL DEFAULT 'free',
                     host_id INTEGER,
                     host_username TEXT,
                     started_at INTEGER,
                     panel_message_id INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS room_members (
+                    room_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    username TEXT,
+                    joined_at INTEGER NOT NULL,
+                    PRIMARY KEY (room_id, user_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS scheduled_briefings (
@@ -118,7 +126,7 @@ class Database:
                     host_username TEXT,
                     usernames_json TEXT NOT NULL,
                     run_at INTEGER NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending' -- 'pending' | 'sent'
+                    status TEXT NOT NULL DEFAULT 'pending'
                 );
                 """
             )
@@ -146,7 +154,9 @@ class Database:
 
     def get_notify_topic_id(self) -> Optional[int]:
         val = self.get_setting("notify_topic_id")
-        return int(val) if val and val.isdigit() else None
+        if val and val.isdigit() and int(val) > 0:
+            return int(val)
+        return None
 
     def add_role(self, role: str, user_id: Optional[int], username: Optional[str]) -> None:
         u_norm = norm_username(username)
@@ -316,6 +326,40 @@ class Database:
                 """,
                 (room_id,),
             )
+            conn.execute("DELETE FROM room_members WHERE room_id = ?", (room_id,))
+
+    def delete_room(self, room_id: int) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM rooms WHERE room_id = ?", (room_id,))
+            conn.execute("DELETE FROM room_members WHERE room_id = ?", (room_id,))
+            conn.execute("DELETE FROM scheduled_briefings WHERE room_id = ?", (room_id,))
+            return cur.rowcount > 0
+
+    def add_room_member(self, room_id: int, user_id: int, username: Optional[str]) -> None:
+        now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO room_members (room_id, user_id, username, joined_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(room_id, user_id) DO UPDATE SET username = excluded.username
+                """,
+                (room_id, user_id, norm_username(username), now),
+            )
+
+    def remove_room_member(self, room_id: int, user_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "DELETE FROM room_members WHERE room_id = ? AND user_id = ?",
+                (room_id, user_id),
+            )
+
+    def get_room_members(self, room_id: int) -> list[sqlite3.Row]:
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT * FROM room_members WHERE room_id = ?",
+                (room_id,),
+            ).fetchall()
 
     def add_scheduled_briefing(
         self,
@@ -377,8 +421,7 @@ def parse_target_arg(arg_text: Optional[str]) -> tuple[Optional[int], Optional[s
     token = arg_text.strip().split()[0]
     if token.lstrip("-").isdigit():
         return int(token), None
-    u = norm_username(token)
-    return None, u
+    return None, norm_username(token)
 
 
 async def kick_without_ban(bot: Bot, chat_id: int, user_id: int) -> bool:
@@ -399,12 +442,12 @@ def build_rooms_keyboard() -> InlineKeyboardMarkup:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"Комната #{r['room_id']} · {r['title']} [{status_label}]",
+                    text=f"#{r['room_id']} · {r['title']} [{status_label}]",
                     callback_data=f"occupy:{r['room_id']}",
                 )
             ]
         )
-    rows.append([InlineKeyboardButton(text="🔄 Обновить список", callback_data="refresh_rooms")])
+    rows.append([InlineKeyboardButton(text="Обновить список", callback_data="refresh_rooms")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -412,8 +455,8 @@ def build_room_panel_keyboard(room_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="📋 Пригласить", callback_data=f"panel_invite:{room_id}"),
-                InlineKeyboardButton(text="🔓 Освободить комнату", callback_data=f"panel_free:{room_id}"),
+                InlineKeyboardButton(text="Пригласить", callback_data=f"panel_invite:{room_id}"),
+                InlineKeyboardButton(text="Освободить комнату", callback_data=f"panel_free:{room_id}"),
             ]
         ]
     )
@@ -539,7 +582,7 @@ async def cmd_start(message: Message) -> None:
     if not db.is_host(user.id, user.username):
         await message.answer(
             "<b>Доступ ограничен</b>\n"
-            "Занимать комнаты и управлять панелью могут только пользователи из белого списка хостов и администраторы бота."
+            "Занимать комнаты и управлять панелью могут только хосты из белого списка и администраторы бота."
         )
         return
 
@@ -547,7 +590,7 @@ async def cmd_start(message: Message) -> None:
     if not rooms:
         await message.answer(
             "<b>Главное меню</b>\n"
-            "Список комнат пока пуст. Добавьте комнату командой <code>/SC</code> в нужном чате."
+            "Список комнат пока пуст. Добавьте комнату командой <code>/SC</code> внутри нужного чата."
         )
         return
 
@@ -614,7 +657,11 @@ async def cmd_sc(message: Message) -> None:
         return
 
     parts = (message.text or "").split(maxsplit=1)
-    custom_title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else (message.chat.title or f"Чат {message.chat.id}")
+    custom_title = (
+        parts[1].strip()
+        if len(parts) > 1 and parts[1].strip()
+        else (message.chat.title or f"Чат {message.chat.id}")
+    )
     room_id = db.upsert_room(
         chat_id=message.chat.id,
         title=custom_title,
@@ -626,6 +673,38 @@ async def cmd_sc(message: Message) -> None:
         f"Название: <b>{custom_title}</b>\n"
         f"Chat ID: <code>{message.chat.id}</code>"
     )
+
+
+@router.message(Command("DC"))
+async def cmd_dc(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    room: Optional[sqlite3.Row] = None
+
+    if len(parts) > 1 and parts[1].strip().lstrip("#").isdigit():
+        room_id = int(parts[1].strip().lstrip("#"))
+        room = db.get_room(room_id)
+    elif message.chat.type != "private":
+        room = db.get_room_by_chat(message.chat.id)
+
+    if not room:
+        await message.reply(
+            "Комната не найдена.\n"
+            "Укажите номер (<code>/DC 1</code>) или вызовите <code>/DC</code> прямо в чате нужной комнаты."
+        )
+        return
+
+    if db.delete_room(int(room["room_id"])):
+        await message.reply(
+            f"<b>Комната удалена из списка</b>\n"
+            f"Номер: <b>#{room['room_id']}</b>\n"
+            f"Название: <b>{room['title']}</b>"
+        )
+    else:
+        await message.reply("Не удалось удалить комнату.")
 
 
 @router.message(Command("HP"))
@@ -659,26 +738,26 @@ async def cmd_ds(message: Message) -> None:
         return
 
     parts = (message.text or "").split(maxsplit=1)
-    target_id, target_u = parse_target_arg(parts[1] if len(parts) > 1 else None)
+    target_id, _ = parse_target_arg(parts[1] if len(parts) > 1 else None)
     if not target_id and message.reply_to_message and message.reply_to_message.from_user:
         target_id = message.reply_to_message.from_user.id
 
     if not target_id:
-        await message.reply("Укажите ID пользователя (<code>/DS 123456789</code>) или ответьте на сообщение участника.")
+        await message.reply("Укажите ID (<code>/DS 123456789</code>) или ответьте на сообщение участника.")
         return
 
     if db.is_sys_admin(target_id):
         await message.reply("Нельзя удалить системного администратора.")
         return
 
-    ok = await kick_without_ban(message.bot, message.chat.id, target_id)
-    if ok:
+    if await kick_without_ban(message.bot, message.chat.id, target_id):
+        if room:
+            db.remove_room_member(int(room["room_id"]), target_id)
         await message.reply(f"Участник <code>{target_id}</code> удалён из группы (без чёрного списка).")
     else:
         await message.reply("Не удалось удалить участника. Проверьте права бота в группе.")
 
 
-# Создание персональной ссылки админом бота: /link @username (работает в ЛС и в группе)
 @router.message(Command("link"))
 async def cmd_link(message: Message, state: FSMContext) -> None:
     user = message.from_user
@@ -688,7 +767,6 @@ async def cmd_link(message: Message, state: FSMContext) -> None:
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) > 1 and norm_username(parts[1]):
         u_norm = norm_username(parts[1])
-        # Если команда вызвана в группе, создаём ссылку в этот чат; если в ЛС — спрашиваем/используем первую комнату или чат
         target_chat_id = message.chat.id if message.chat.type != "private" else (ADMIN_CHAT_ID or 0)
         if not target_chat_id:
             rooms = db.list_rooms()
@@ -709,7 +787,7 @@ async def cmd_link(message: Message, state: FSMContext) -> None:
 
     await state.set_state(FlowStates.waiting_link_target)
     await state.update_data(origin_chat_id=message.chat.id, origin_thread_id=message.message_thread_id)
-    await message.reply("Отправьте <code>@username</code> пользователя, для которого нужно создать персональную ссылку:")
+    await message.reply("Отправьте <code>@username</code> пользователя, для которого нужно создать ссылку:")
 
 
 @router.message(FlowStates.waiting_link_target)
@@ -721,7 +799,7 @@ async def process_link_target(message: Message, state: FSMContext) -> None:
 
     u_norm = norm_username(message.text)
     if not u_norm:
-        await message.reply("Пожалуйста, укажите корректный <code>@username</code>.")
+        await message.reply("Укажите корректный <code>@username</code>.")
         return
 
     data = await state.get_data()
@@ -798,7 +876,6 @@ async def cb_occupy_room(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Эта комната уже занята.", show_alert=True)
         return
 
-    # Если админ вмешивается в занятую комнату — освобождаем/перехватываем или открываем панель
     if room["status"] == "free":
         ok = db.occupy_room(room_id, user.id, user.username)
         if not ok:
@@ -824,16 +901,22 @@ async def cb_occupy_room(callback: CallbackQuery, bot: Bot) -> None:
         logger.warning("Не удалось отправить приветствие/панель в комнату %s: %s", room_id, exc)
 
 
-# Приветствие и отправка панели при входе хоста в чат комнаты, если он занял комнату
 @router.chat_member()
 async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot) -> None:
-    new_status = event.new_chat_member.status
+    room = db.get_room_by_chat(event.chat.id)
+    if not room:
+        return
+
+    member_user = event.new_chat_member.user
     old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+
     if old_status in ("left", "kicked") and new_status in ("member", "administrator", "restricted"):
-        room = db.get_room_by_chat(event.chat.id)
-        if room and room["status"] == "occupied" and room["host_id"] == event.new_chat_member.user.id:
-            if not room["panel_message_id"]:
-                await send_room_panel(bot, room)
+        db.add_room_member(int(room["room_id"]), member_user.id, member_user.username)
+        if room["status"] == "occupied" and room["host_id"] == member_user.id and not room["panel_message_id"]:
+            await send_room_panel(bot, room)
+    elif new_status in ("left", "kicked"):
+        db.remove_room_member(int(room["room_id"]), member_user.id)
 
 
 @router.callback_query(F.data.startswith("panel_free:"))
@@ -866,14 +949,19 @@ async def cb_panel_free(callback: CallbackQuery, bot: Bot) -> None:
     for adm in admins_in_chat:
         protected_ids.add(adm.user.id)
 
-    # Кикаем хоста, если он не в списке защищённых (не админ чата и не SYS_ADMIN)
+    ids_to_kick: set[int] = set()
+    for m in db.get_room_members(room_id):
+        uid = int(m["user_id"])
+        if uid not in protected_ids:
+            ids_to_kick.add(uid)
+    if host_id and int(host_id) not in protected_ids:
+        ids_to_kick.add(int(host_id))
+
     kicked_count = 0
-    if host_id and host_id not in protected_ids:
-        if await kick_without_ban(bot, chat_id, int(host_id)):
+    for uid in ids_to_kick:
+        if await kick_without_ban(bot, chat_id, uid):
             kicked_count += 1
 
-    # Попытка кикнуть недавних участников через get_chat_member не даёт полный список всех участников
-    # без хранения списка участников при входе — фиксируем вошедших участников через chat_member
     db.release_room(room_id)
     await callback.answer("Комната освобождена.")
 
@@ -950,7 +1038,7 @@ async def process_briefing_users(message: Message, state: FSMContext) -> None:
         f"Участников: <b>{len(usernames)}</b> ({', '.join('@' + u for u in usernames)})\n\n"
         "Когда выдать ссылки и отправить уведомление?\n"
         "• Напишите <code>сейчас</code> — для мгновенной выдачи\n"
-        "• Или укажите задержку в минутах, например <code>15</code> (через 15 минут)"
+        "• Или укажите задержку в минутах, например <code>15</code>"
     )
 
 
@@ -1005,7 +1093,7 @@ async def process_briefing_delay(message: Message, state: FSMContext) -> None:
         )
         return
 
-    await message.reply("Некорректный формат времени. Запустите кнопку «Пригласить» заново.")
+    await message.reply("Некорректный формат времени. Нажмите «Пригласить» заново.")
 
 
 async def scheduled_briefings_worker(bot: Bot) -> None:
