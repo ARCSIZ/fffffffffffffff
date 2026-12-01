@@ -9,6 +9,7 @@ from typing import Optional
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -419,6 +420,14 @@ class FlowStates(StatesGroup):
     waiting_briefing_delay = State()
 
 
+def get_room_display_number(room_id: int) -> int:
+    rooms = db.list_rooms()
+    for idx, r in enumerate(rooms, start=1):
+        if int(r["room_id"]) == room_id:
+            return idx
+    return room_id
+
+
 def parse_target_arg(arg_text: Optional[str]) -> tuple[Optional[int], Optional[str]]:
     if not arg_text:
         return None, None
@@ -441,12 +450,12 @@ async def kick_without_ban(bot: Bot, chat_id: int, user_id: int) -> bool:
 def build_rooms_keyboard() -> InlineKeyboardMarkup:
     rooms = db.list_rooms()
     rows: list[list[InlineKeyboardButton]] = []
-    for r in rooms:
+    for idx, r in enumerate(rooms, start=1):
         status_label = "СВОБОДНА" if r["status"] == "free" else f"ЗАНЯТА (@{r['host_username'] or r['host_id']})"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"#{r['room_id']} · {r['title']} [{status_label}]",
+                    text=f"#{idx} · {r['title']} [{status_label}]",
                     callback_data=f"occupy:{r['room_id']}",
                 )
             ]
@@ -471,9 +480,10 @@ async def send_room_panel(bot: Bot, room: sqlite3.Row) -> None:
     started_at = room["started_at"] or now_ts
     elapsed = format_duration(now_ts - started_at)
     host_tag = f"@{room['host_username']}" if room["host_username"] else f"ID {room['host_id']}"
+    display_num = get_room_display_number(int(room["room_id"]))
 
     text = (
-        f"<b>КОМНАТА #{room['room_id']} · {room['title']}</b>\n"
+        f"<b>КОМНАТА #{display_num} · {room['title']}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Статус:</b> ЗАНЯТА\n"
         f"<b>Хост:</b> {host_tag} (<code>{room['host_id']}</code>)\n"
@@ -515,7 +525,6 @@ async def create_personal_request_link(
     invite = await bot.create_chat_invite_link(
         chat_id=target_chat_id,
         name=f"req_{u_norm[:20]}",
-        member_limit=1,
         creates_join_request=True,
     )
     db.add_invite_link(
@@ -539,24 +548,36 @@ async def dispatch_briefing_now(
     deliver_thread_id: Optional[int] = None,
 ) -> None:
     generated: list[tuple[str, str]] = []
-    for u in usernames:
-        link = await create_personal_request_link(
-            bot=bot,
-            target_chat_id=room_chat_id,
-            target_username=u,
-            created_by=host_id,
-        )
-        generated.append((u, link))
+    errors: list[str] = []
 
+    for u in usernames:
+        try:
+            link = await create_personal_request_link(
+                bot=bot,
+                target_chat_id=room_chat_id,
+                target_username=u,
+                created_by=host_id,
+            )
+            generated.append((u, link))
+        except Exception as exc:
+            logger.warning("Ошибка создания ссылки для @%s в чате %s: %s", u, room_chat_id, exc)
+            errors.append(f"@{u} ({exc})")
+
+    display_num = get_room_display_number(room_id)
     host_label = f"@{host_username}" if host_username else f"ID {host_id}"
     lines_host = [
-        f"<b>ПРОФИЛАКТИЧЕСКАЯ БЕСЕДА · КОМНАТА #{room_id} ({room_title})</b>",
+        f"<b>ПРОФИЛАКТИЧЕСКАЯ БЕСЕДА · КОМНАТА #{display_num} ({room_title})</b>",
         "━━━━━━━━━━━━━━━━━━━━",
         f"<b>Хост:</b> {host_label}",
-        "<b>Персональные ссылки (только с заявкой):</b>",
     ]
-    for u, link in generated:
-        lines_host.append(f"• @{u}: {link}")
+    if generated:
+        lines_host.append("<b>Персональные ссылки (только с заявкой):</b>")
+        for u, link in generated:
+            lines_host.append(f"• @{u}: {link}")
+    if errors:
+        lines_host.append("<b>Ошибки создания ссылок:</b>")
+        for err in errors:
+            lines_host.append(f"• {err}")
 
     await bot.send_message(
         chat_id=deliver_chat_id,
@@ -565,15 +586,16 @@ async def dispatch_briefing_now(
         disable_web_page_preview=True,
     )
 
-    users_list_str = ", ".join(f"@{u}" for u, _ in generated)
-    admin_text = (
-        f"<b>НАЗНАЧЕНА ПРОФИЛАКТИЧЕСКАЯ БЕСЕДА</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<b>Комната:</b> #{room_id} · {room_title}\n"
-        f"<b>Хост:</b> {host_label} (<code>{host_id}</code>)\n"
-        f"<b>Участники:</b> {users_list_str}"
-    )
-    await notify_admin_topic(bot, admin_text)
+    if generated:
+        users_list_str = ", ".join(f"@{u}" for u, _ in generated)
+        admin_text = (
+            f"<b>НАЗНАЧЕНА ПРОФИЛАКТИЧЕСКАЯ БЕСЕДА</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Комната:</b> #{display_num} · {room_title}\n"
+            f"<b>Хост:</b> {host_label} (<code>{host_id}</code>)\n"
+            f"<b>Участники:</b> {users_list_str}"
+        )
+        await notify_admin_topic(bot, admin_text)
 
 
 @router.message(CommandStart())
@@ -671,9 +693,10 @@ async def cmd_sc(message: Message) -> None:
         title=custom_title,
         thread_id=message.message_thread_id,
     )
+    display_num = get_room_display_number(room_id)
     await message.reply(
         f"<b>Комната зарегистрирована</b>\n"
-        f"Номер: <b>#{room_id}</b>\n"
+        f"Номер: <b>#{display_num}</b>\n"
         f"Название: <b>{custom_title}</b>\n"
         f"Chat ID: <code>{message.chat.id}</code>"
     )
@@ -687,25 +710,32 @@ async def cmd_dc(message: Message) -> None:
 
     parts = (message.text or "").split(maxsplit=1)
     room: Optional[sqlite3.Row] = None
+    removed_num: Optional[int] = None
 
     if len(parts) > 1 and parts[1].strip().lstrip("#").isdigit():
-        room_id = int(parts[1].strip().lstrip("#"))
-        room = db.get_room(room_id)
+        visual_idx = int(parts[1].strip().lstrip("#"))
+        rooms = db.list_rooms()
+        if 1 <= visual_idx <= len(rooms):
+            room = rooms[visual_idx - 1]
+            removed_num = visual_idx
     elif message.chat.type != "private":
         room = db.get_room_by_chat(message.chat.id)
+        if room:
+            removed_num = get_room_display_number(int(room["room_id"]))
 
     if not room:
         await message.reply(
             "Комната не найдена.\n"
-            "Укажите номер (<code>/DC 1</code>) или вызовите <code>/DC</code> прямо в чате нужной комнаты."
+            "Укажите её порядковый номер из меню (<code>/DC 1</code>) или вызовите <code>/DC</code> в чате комнаты."
         )
         return
 
     if db.delete_room(int(room["room_id"])):
         await message.reply(
             f"<b>Комната удалена из списка</b>\n"
-            f"Номер: <b>#{room['room_id']}</b>\n"
-            f"Название: <b>{room['title']}</b>"
+            f"Номер: <b>#{removed_num}</b>\n"
+            f"Название: <b>{room['title']}</b>\n"
+            f"Нумерация оставшихся комнат пересчитана автоматически."
         )
     else:
         await message.reply("Не удалось удалить комнату.")
@@ -779,11 +809,15 @@ async def cmd_link(message: Message, state: FSMContext) -> None:
         if not target_chat_id:
             await message.reply("Не указан целевой чат. Вызовите <code>/link @username</code> в нужной группе.")
             return
-        link = await create_personal_request_link(message.bot, target_chat_id, u_norm, user.id)
+        try:
+            link = await create_personal_request_link(message.bot, target_chat_id, u_norm, user.id)
+        except TelegramBadRequest as exc:
+            await message.reply(f"Не удалось создать ссылку: <code>{exc.message}</code>")
+            return
         await message.reply(
             f"<b>Персональная ссылка создана</b>\n"
             f"Для пользователя: <b>@{u_norm}</b>\n"
-            f"Режим: заявка на вступление (1 вход)\n"
+            f"Режим: заявка на вступление\n"
             f"Ссылка: {link}",
             disable_web_page_preview=True,
         )
@@ -819,11 +853,16 @@ async def process_link_target(message: Message, state: FSMContext) -> None:
         await message.reply("Не найден целевой чат для создания ссылки.")
         return
 
-    link = await create_personal_request_link(message.bot, target_chat_id, u_norm, user.id)
+    try:
+        link = await create_personal_request_link(message.bot, target_chat_id, u_norm, user.id)
+    except TelegramBadRequest as exc:
+        await message.reply(f"Не удалось создать ссылку: <code>{exc.message}</code>")
+        return
+
     await message.reply(
         f"<b>Персональная ссылка создана</b>\n"
         f"Для пользователя: <b>@{u_norm}</b>\n"
-        f"Режим: заявка на вступление (1 вход)\n"
+        f"Режим: заявка на вступление\n"
         f"Ссылка: {link}",
         disable_web_page_preview=True,
     )
@@ -887,8 +926,9 @@ async def cb_occupy_room(callback: CallbackQuery, bot: Bot) -> None:
             return
 
     updated_room = db.get_room(room_id)
+    display_num = get_room_display_number(room_id)
     await callback.message.edit_reply_markup(reply_markup=build_rooms_keyboard())
-    await callback.answer(f"Комната #{room_id} закреплена за вами.")
+    await callback.answer(f"Комната #{display_num} закреплена за вами.")
 
     try:
         await bot.send_message(
@@ -896,7 +936,7 @@ async def cb_occupy_room(callback: CallbackQuery, bot: Bot) -> None:
             message_thread_id=updated_room["thread_id"],
             text=(
                 f"<b>Приветствуем хоста комнаты!</b>\n"
-                f"Комната <b>#{updated_room['room_id']} · {updated_room['title']}</b> занята пользователем "
+                f"Комната <b>#{display_num} · {updated_room['title']}</b> занята пользователем "
                 f"<b>{('@' + user.username) if user.username else user.full_name}</b>."
             ),
         )
@@ -938,6 +978,7 @@ async def cb_panel_free(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Освободить комнату может только хост или администратор.", show_alert=True)
         return
 
+    display_num = get_room_display_number(room_id)
     chat_id = int(room["chat_id"])
     host_id = room["host_id"]
     host_username = room["host_username"]
@@ -967,14 +1008,14 @@ async def cb_panel_free(callback: CallbackQuery, bot: Bot) -> None:
             kicked_count += 1
 
     db.release_room(room_id)
-    await callback.answer("Комната освобождена.")
+    await callback.answer(f"Комната #{display_num} освобождена.")
 
     try:
         await bot.send_message(
             chat_id=chat_id,
             message_thread_id=room["thread_id"],
             text=(
-                f"<b>Комната #{room_id} · {room['title']} освобождена</b>\n"
+                f"<b>Комната #{display_num} · {room['title']} освобождена</b>\n"
                 f"Длительность сессии: <code>{elapsed_str}</code>"
             ),
         )
@@ -987,7 +1028,7 @@ async def cb_panel_free(callback: CallbackQuery, bot: Bot) -> None:
         (
             f"<b>КОМНАТА ОСВОБОЖДЕНА</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Комната:</b> #{room_id} · {room['title']}\n"
+            f"<b>Комната:</b> #{display_num} · {room['title']}\n"
             f"<b>Хост:</b> {host_tag} (<code>{host_id}</code>)\n"
             f"<b>Длительность:</b> <code>{elapsed_str}</code>\n"
             f"<b>Исключено (без ЧС):</b> {kicked_count}"
