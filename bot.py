@@ -894,12 +894,16 @@ async def on_join_request(event: ChatJoinRequest, bot: Bot) -> None:
 
 @router.callback_query(F.data == "refresh_rooms")
 async def cb_refresh_rooms(callback: CallbackQuery) -> None:
-    await callback.message.edit_text(
-        "<b>Главное меню комнат</b>\n"
-        "Выберите свободную комнату, чтобы занять её:",
-        reply_markup=build_rooms_keyboard(),
-    )
-    await callback.answer()
+    try:
+        await callback.message.edit_text(
+            "<b>Главное меню комнат</b>\n"
+            "Выберите свободную комнату, чтобы занять её:",
+            reply_markup=build_rooms_keyboard(),
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message:
+            raise
+    await callback.answer("Список актуален.")
 
 
 @router.callback_query(F.data.startswith("occupy:"))
@@ -927,7 +931,11 @@ async def cb_occupy_room(callback: CallbackQuery, bot: Bot) -> None:
 
     updated_room = db.get_room(room_id)
     display_num = get_room_display_number(room_id)
-    await callback.message.edit_reply_markup(reply_markup=build_rooms_keyboard())
+    try:
+        await callback.message.edit_reply_markup(reply_markup=build_rooms_keyboard())
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message:
+            raise
     await callback.answer(f"Комната #{display_num} закреплена за вами.")
 
     try:
