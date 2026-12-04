@@ -90,6 +90,15 @@ class Database:
                     UNIQUE(role, username)
                 );
 
+                CREATE TABLE IF NOT EXISTS banned_users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
+                    username TEXT,
+                    reason TEXT,
+                    created_by INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS invite_links (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     chat_id INTEGER NOT NULL,
@@ -208,6 +217,101 @@ class Database:
                 (role,),
             ).fetchall()
 
+    def add_ban_record(
+        self,
+        user_id: Optional[int],
+        username: Optional[str],
+        created_by: int,
+        reason: Optional[str] = None,
+    ) -> None:
+        u_norm = norm_username(username)
+        now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        with self._conn() as conn:
+            existing = None
+            if user_id is not None and u_norm:
+                existing = conn.execute(
+                    "SELECT id FROM banned_users WHERE user_id = ? OR username = ?",
+                    (user_id, u_norm),
+                ).fetchone()
+            elif user_id is not None:
+                existing = conn.execute(
+                    "SELECT id FROM banned_users WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+            elif u_norm:
+                existing = conn.execute(
+                    "SELECT id FROM banned_users WHERE username = ?",
+                    (u_norm,),
+                ).fetchone()
+
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE banned_users
+                    SET user_id = COALESCE(?, user_id),
+                        username = COALESCE(?, username),
+                        reason = COALESCE(?, reason),
+                        created_by = ?,
+                        created_at = ?
+                    WHERE id = ?
+                    """,
+                    (user_id, u_norm, reason, created_by, now, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO banned_users (user_id, username, reason, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (user_id, u_norm, reason, created_by, now),
+                )
+
+    def remove_ban_record(self, user_id: Optional[int], username: Optional[str]) -> bool:
+        u_norm = norm_username(username)
+        with self._conn() as conn:
+            if user_id is not None and u_norm:
+                cur = conn.execute(
+                    "DELETE FROM banned_users WHERE user_id = ? OR username = ?",
+                    (user_id, u_norm),
+                )
+                return cur.rowcount > 0
+            if user_id is not None:
+                cur = conn.execute("DELETE FROM banned_users WHERE user_id = ?", (user_id,))
+                return cur.rowcount > 0
+            if u_norm:
+                cur = conn.execute("DELETE FROM banned_users WHERE username = ?", (u_norm,))
+                return cur.rowcount > 0
+        return False
+
+    def is_user_banned(self, user_id: Optional[int], username: Optional[str] = None) -> bool:
+        u_norm = norm_username(username)
+        with self._conn() as conn:
+            if user_id is not None:
+                row = conn.execute(
+                    "SELECT id, username FROM banned_users WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                if row:
+                    if u_norm and row["username"] != u_norm:
+                        conn.execute(
+                            "UPDATE banned_users SET username = ? WHERE id = ?",
+                            (u_norm, row["id"]),
+                        )
+                    return True
+            if u_norm:
+                row = conn.execute(
+                    "SELECT id, user_id FROM banned_users WHERE username = ?",
+                    (u_norm,),
+                ).fetchone()
+                if row:
+                    if user_id is not None and row["user_id"] is None:
+                        conn.execute(
+                            "UPDATE banned_users SET user_id = ? WHERE id = ?",
+                            (user_id, row["id"]),
+                        )
+                    return True
+        return False
+
     def sync_user_id_by_username(self, user_id: int, username: Optional[str]) -> None:
         u_norm = norm_username(username)
         if not u_norm:
@@ -215,6 +319,10 @@ class Database:
         with self._conn() as conn:
             conn.execute(
                 "UPDATE bot_roles SET user_id = ? WHERE username = ? AND user_id IS NULL",
+                (user_id, u_norm),
+            )
+            conn.execute(
+                "UPDATE banned_users SET user_id = ? WHERE username = ? AND user_id IS NULL",
                 (user_id, u_norm),
             )
 
@@ -454,6 +562,26 @@ def get_room_display_number(room_id: int) -> int:
     return room_id
 
 
+def parse_ban_args(arg_text: Optional[str]) -> tuple[Optional[int], Optional[str], Optional[str]]:
+    if not arg_text:
+        return None, None, None
+    tokens = arg_text.strip().split()
+    user_id: Optional[int] = None
+    username: Optional[str] = None
+    reason_parts: list[str] = []
+
+    for tok in tokens:
+        if tok.lstrip("-").isdigit() and user_id is None:
+            user_id = int(tok)
+        elif tok.startswith("@") and username is None:
+            username = norm_username(tok)
+        else:
+            reason_parts.append(tok)
+
+    reason = " ".join(reason_parts).strip() or None
+    return user_id, username, reason
+
+
 def parse_target_arg(arg_text: Optional[str]) -> tuple[Optional[int], Optional[str]]:
     if not arg_text:
         return None, None
@@ -479,6 +607,26 @@ def format_role_entry(row: sqlite3.Row) -> str:
     return f"• {line}"
 
 
+async def ban_user_in_chat(bot: Bot, chat_id: int, user_id: int) -> bool:
+    if db.is_sys_admin(user_id):
+        return False
+    try:
+        await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+        return True
+    except Exception as exc:
+        logger.warning("Не удалось забанить %s в чате %s: %s", user_id, chat_id, exc)
+        return False
+
+
+async def unban_user_in_chat(bot: Bot, chat_id: int, user_id: int) -> bool:
+    try:
+        await bot.unban_chat_member(chat_id=chat_id, user_id=user_id, only_if_banned=True)
+        return True
+    except Exception as exc:
+        logger.warning("Не удалось разбанить %s в чате %s: %s", user_id, chat_id, exc)
+        return False
+
+
 async def kick_without_ban(bot: Bot, chat_id: int, user_id: int) -> bool:
     try:
         await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
@@ -487,6 +635,18 @@ async def kick_without_ban(bot: Bot, chat_id: int, user_id: int) -> bool:
     except Exception as exc:
         logger.warning("Не удалось кикнуть %s из чата %s: %s", user_id, chat_id, exc)
         return False
+
+
+async def enforce_ban_on_join(bot: Bot, chat_id: int, user_id: Optional[int], username: Optional[str]) -> bool:
+    if not db.is_user_banned(user_id, username):
+        return False
+    if user_id and not db.is_sys_admin(user_id):
+        await ban_user_in_chat(bot, chat_id, user_id)
+        room = db.get_room_by_chat(chat_id)
+        if room:
+            db.remove_room_member(int(room["room_id"]), user_id)
+        return True
+    return False
 
 
 def build_rooms_keyboard() -> InlineKeyboardMarkup:
@@ -650,7 +810,8 @@ async def cmd_start(message: Message) -> None:
     if not db.is_host(user.id, user.username):
         await message.answer(
             "<b>Доступ ограничен</b>\n"
-            "Занимать комнаты и управлять панелью могут только хосты из белого списка и администраторы бота."
+            "Занимать комнаты и управлять панелью могут только хосты из белого списка и администраторы бота.\n"
+            "Список доступных команд: <code>/help</code>"
         )
         return
 
@@ -667,6 +828,166 @@ async def cmd_start(message: Message) -> None:
         "Выберите свободную комнату, чтобы занять её:",
         reply_markup=build_rooms_keyboard(),
     )
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    user = message.from_user
+    if not user:
+        return
+    db.sync_user_id_by_username(user.id, user.username)
+
+    is_sys = db.is_sys_admin(user.id)
+    is_admin = db.is_bot_admin(user.id, user.username)
+    is_host_user = db.is_host(user.id, user.username)
+
+    lines: list[str] = ["<b>СПРАВКА ПО КОМАНДАМ</b>", "━━━━━━━━━━━━━━━━━━━━"]
+
+    if is_sys:
+        lines.append("<b>Уровень допуска:</b> Системный администратор")
+    elif is_admin:
+        lines.append("<b>Уровень допуска:</b> Администратор бота")
+    elif is_host_user:
+        lines.append("<b>Уровень допуска:</b> Хост")
+    else:
+        lines.append("<b>Уровень допуска:</b> Пользователь")
+
+    lines.append("")
+    lines.append("<b>Общие команды:</b>")
+    lines.append("• <code>/start</code> — открыть меню комнат (для хостов и администраторов)")
+    lines.append("• <code>/help</code> — показать доступные вам команды")
+
+    if is_host_user and not is_admin:
+        lines.append("")
+        lines.append("<b>Команды хоста:</b>")
+        lines.append("• <code>/HP</code> — открыть панель управления комнатой")
+        lines.append("• <code>/DS [@username / id или реплай]</code> — удалить участника без ЧС")
+
+    if is_admin:
+        lines.append("")
+        lines.append("<b>Комнаты и управление сессией:</b>")
+        lines.append("• <code>/SC [название]</code> — зарегистрировать или обновить комнату")
+        lines.append("• <code>/DC [номер]</code> — удалить комнату из списка")
+        lines.append("• <code>/HP</code> — открыть панель управления комнатой")
+        lines.append("• <code>/DS [@username / id или реплай]</code> — удалить участника без ЧС")
+
+        lines.append("")
+        lines.append("<b>Ссылки, оповещения и блокировки:</b>")
+        lines.append("• <code>/link [@username]</code> — создать персональную ссылку с заявкой")
+        lines.append("• <code>/STN</code> — задать топик для оповещений в чате администрации")
+        lines.append("• <code>/BU [@username] [id] [причина]</code> — выдать автобан (при входе и возврате)")
+        lines.append("• <code>/UBU [@username / id]</code> — снять автобан с пользователя")
+
+        lines.append("")
+        lines.append("<b>Управление хостами:</b>")
+        lines.append("• <code>/AH [@username / id]</code> — добавить в белый список хостов")
+        lines.append("• <code>/RH [@username / id]</code> — убрать из белого списка хостов")
+        lines.append("• <code>/HL</code> — посмотреть белый список хостов")
+        lines.append("• <code>/AL</code> — посмотреть список администраторов бота")
+
+    if is_sys:
+        lines.append("")
+        lines.append("<b>Системный администратор:</b>")
+        lines.append("• <code>/AD [@username / id]</code> — выдать права администратора бота")
+        lines.append("• <code>/RA [@username / id]</code> — снять права администратора бота")
+
+    await message.reply("\n".join(lines))
+
+
+@router.message(Command("BU"))
+async def cmd_bu(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    target_id, target_u, reason = parse_ban_args(parts[1] if len(parts) > 1 else None)
+
+    if not target_id and not target_u and message.reply_to_message and message.reply_to_message.from_user:
+        rep_user = message.reply_to_message.from_user
+        target_id = rep_user.id
+        target_u = norm_username(rep_user.username)
+
+    if not target_id and not target_u:
+        await message.reply(
+            "Использование: <code>/BU @username</code>, <code>/BU 123456789</code> или <code>/BU @username 123456789</code>"
+        )
+        return
+
+    if target_id and db.is_sys_admin(target_id):
+        await message.reply("Нельзя заблокировать системного администратора.")
+        return
+
+    db.add_ban_record(user_id=target_id, username=target_u, created_by=user.id, reason=reason)
+
+    banned_now_chats: list[str] = []
+    candidate_chats: set[int] = set()
+    if message.chat.type != "private":
+        candidate_chats.add(message.chat.id)
+    for r in db.list_rooms():
+        candidate_chats.add(int(r["chat_id"]))
+    if ADMIN_CHAT_ID:
+        candidate_chats.add(ADMIN_CHAT_ID)
+
+    if target_id:
+        for cid in candidate_chats:
+            if await ban_user_in_chat(message.bot, cid, target_id):
+                banned_now_chats.append(str(cid))
+        for r in db.list_rooms():
+            db.remove_room_member(int(r["room_id"]), target_id)
+
+    info_parts: list[str] = []
+    if target_u:
+        info_parts.append(f"@{target_u}")
+    if target_id:
+        info_parts.append(f"<code>{target_id}</code>")
+
+    reply_lines = [
+        "<b>Пользователь добавлен в автобан (Чёрный список)</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"<b>Цель:</b> {' · '.join(info_parts)}",
+        "<b>Режим:</b> блокировка в ЧС при входе и любом повторном возвращении",
+    ]
+    if reason:
+        reply_lines.append(f"<b>Причина:</b> {reason}")
+    if banned_now_chats:
+        reply_lines.append(f"<b>Забанен сейчас в чатах:</b> <code>{', '.join(banned_now_chats)}</code>")
+
+    await message.reply("\n".join(reply_lines))
+
+
+@router.message(Command("UBU"))
+async def cmd_ubu(message: Message) -> None:
+    user = message.from_user
+    if not user or not db.is_bot_admin(user.id, user.username):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    target_id, target_u = parse_target_arg(parts[1] if len(parts) > 1 else None)
+    if not target_id and not target_u:
+        await message.reply("Использование: <code>/UBU @username</code> или <code>/UBU 123456789</code>")
+        return
+
+    removed = db.remove_ban_record(target_id, target_u)
+    unbanned_chats: list[str] = []
+    if target_id:
+        candidate_chats: set[int] = set()
+        if message.chat.type != "private":
+            candidate_chats.add(message.chat.id)
+        for r in db.list_rooms():
+            candidate_chats.add(int(r["chat_id"]))
+        for cid in candidate_chats:
+            if await unban_user_in_chat(message.bot, cid, target_id):
+                unbanned_chats.append(str(cid))
+
+    label = f"@{target_u}" if target_u else f"<code>{target_id}</code>"
+    if removed or unbanned_chats:
+        text = f"Автобан снят для {label}."
+        if unbanned_chats:
+            text += f"\nСнят бан в чатах: <code>{', '.join(unbanned_chats)}</code>"
+        await message.reply(text)
+    else:
+        await message.reply(f"Запись об автобане для {label} не найдена.")
 
 
 @router.message(Command("STN"))
@@ -985,6 +1306,10 @@ async def on_join_request(event: ChatJoinRequest, bot: Bot) -> None:
     req_u = norm_username(req_user.username)
     db.sync_user_id_by_username(req_user.id, req_u)
 
+    if await enforce_ban_on_join(bot, event.chat.id, req_user.id, req_u):
+        await bot.decline_chat_join_request(chat_id=event.chat.id, user_id=req_user.id)
+        return
+
     invite_link_str = event.invite_link.invite_link if event.invite_link else None
     if not invite_link_str:
         await bot.decline_chat_join_request(chat_id=event.chat.id, user_id=req_user.id)
@@ -1066,13 +1391,17 @@ async def cb_occupy_room(callback: CallbackQuery, bot: Bot) -> None:
 
 @router.chat_member()
 async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot) -> None:
-    room = db.get_room_by_chat(event.chat.id)
-    if not room:
-        return
-
     member_user = event.new_chat_member.user
     old_status = event.old_chat_member.status
     new_status = event.new_chat_member.status
+
+    if new_status in ("member", "administrator", "restricted"):
+        if await enforce_ban_on_join(bot, event.chat.id, member_user.id, member_user.username):
+            return
+
+    room = db.get_room_by_chat(event.chat.id)
+    if not room:
+        return
 
     if old_status in ("left", "kicked") and new_status in ("member", "administrator", "restricted"):
         db.add_room_member(int(room["room_id"]), member_user.id, member_user.username)
